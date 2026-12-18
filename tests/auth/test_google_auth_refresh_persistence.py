@@ -119,6 +119,55 @@ def test_get_credentials_skips_session_update_when_refresh_persist_fails(monkeyp
     assert session_cache_writes[0][0] == "session-1"
 
 
+class _BoundSessionStore(_OAuthSessionStore):
+    """Mimics OAuth21SessionStore: a session stays bound to its first user."""
+
+    def store_session(self, **kwargs):
+        if kwargs.get("mcp_session_id") and kwargs["user_email"] != self._session_user:
+            raise ValueError("Session is already bound to a different user")
+        super().store_session(**kwargs)
+
+
+def test_get_credentials_refresh_does_not_rebind_session_to_other_user(monkeypatch):
+    # One MCP session uses several accounts. Refreshing the second account must
+    # succeed without trying to rebind the session, which the store refuses.
+    file_creds = _RefreshableCredentials()
+    oauth_store = _BoundSessionStore(
+        session_credentials=None, session_user="first@example.com"
+    )
+    credential_store = _CredentialStore(existing_credentials=file_creds)
+    session_cache_writes = []
+
+    monkeypatch.delenv("MCP_SINGLE_USER_MODE", raising=False)
+    monkeypatch.setattr(
+        "auth.google_auth.get_oauth21_session_store", lambda: oauth_store
+    )
+    monkeypatch.setattr(
+        "auth.google_auth.get_credential_store", lambda: credential_store
+    )
+    monkeypatch.setattr("auth.google_auth.is_stateless_mode", lambda: False)
+    monkeypatch.setattr(
+        "auth.google_auth.has_required_scopes", lambda scopes, required: True
+    )
+    monkeypatch.setattr(
+        "auth.google_auth.save_credentials_to_session",
+        lambda *args: session_cache_writes.append(args),
+    )
+
+    result = get_credentials(
+        user_google_email="second@example.com",
+        required_scopes=["scope.a"],
+        session_id="session-1",
+    )
+
+    assert result is file_creds
+    assert result.token == "fresh-token"
+    assert credential_store.store_calls == [("second@example.com", "fresh-token")]
+    assert len(oauth_store.store_calls) == 1
+    assert oauth_store.store_calls[0]["mcp_session_id"] is None
+    assert session_cache_writes == []
+
+
 def test_get_credentials_single_user_returns_none_for_missing_requested_user(
     monkeypatch,
 ):
